@@ -32,6 +32,21 @@ use std::collections::HashMap;
 /// [`kernels::layout_read_index`] and reports whether it needed a chain.
 /// An unlowerable layout answers `false` — it is certainly not a flat
 /// read.
+/// The (chain, index) the production lowering emits for `layout` read
+/// over its own `dims`, or `None` when it refuses the layout.
+fn lowered_read(
+    layout: &luminal_cuda_lite::layouts::DecodedLayout,
+    dims: &[usize],
+) -> Option<(String, String)> {
+    kernels::layout_read_index(
+        "probe",
+        layout,
+        &dims.iter().copied().map(Into::into).collect::<Vec<_>>(),
+        Coords::FlatIndex { prefix: "c" },
+    )
+    .ok()
+}
+
 fn reads_flat(layout: &luminal_cuda_lite::layouts::DecodedLayout, dims: &[usize]) -> bool {
     kernels::layout_read_index(
         "probe",
@@ -244,10 +259,14 @@ fn sources_via_descriptors(
         // old zero-behavior assert (composed_access always None) died
         // with the premise; the caller now pins where divergence from
         // the buffer-table route is required vs forbidden.
-        // Option B: the divergence discriminator is the slot LAYOUT —
-        // an operand whose read does not simplify to the identity.
-        // (A view whose composed layout IS direct would be a flat read
-        // on both routes, correctly.)
+        // Option B: the divergence discriminator is the slot LAYOUT
+        // against the layout the buffer table carries for the same read
+        // (the resident's). The search may elect a left-major
+        // intermediate, so "the read is not row-major flat" is wrong in
+        // both directions: a left-major buffer read in its own layout is
+        // the same kernel on both routes, and a row-major [3, 8] view of
+        // a left-major [8, 3] buffer is a flat read that the buffer table
+        // still refuses on extents.
         let folded = operand_info.iter().enumerate().any(|(operand, slot)| {
             if !op.operand_reads_memory(operand) {
                 return false;
@@ -256,11 +275,16 @@ fn sources_via_descriptors(
                 .layout
                 .literal_extents()
                 .expect("elected slot layouts are literal in these fixtures");
-            // Ask the PRODUCTION read path: an operand whose expression
-            // simplifies to the bare `i` emits no chain and is the flat
-            // read; anything else (including an unlowerable layout) is a
-            // fold.
-            !reads_flat(&slot.layout, &dims)
+            let resident = &plan.buffers[&reads[operand]].layout;
+            let resident_dims = resident
+                .literal_extents()
+                .expect("plan buffer's layout has literal extents");
+            // Ask the PRODUCTION read path for both; an unlowerable slot
+            // layout is a fold.
+            let read = lowered_read(&slot.layout, &dims);
+            dims != resident_dims
+                || read.is_none()
+                || read != lowered_read(resident, &resident_dims)
         });
         let kernel = luminal_cuda_lite::as_kernel_op(op.as_ref())
             .unwrap_or_else(|| panic!("elected op {label} has no kernel interface"));
